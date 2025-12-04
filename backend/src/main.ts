@@ -36,6 +36,43 @@ function computeCB(targetIntensity: number, actualIntensity: number, fuelConsump
   return (targetIntensity - actualIntensity) * energyInScope;
 }
 
+function generateInvoice(data: {
+  invoiceNumber: string;
+  userName: string;
+  shipId: string;
+  transactionType: 'BANKING' | 'APPLY_CREDITS';
+  amount: number;
+  year: number;
+  cbBefore: number;
+  cbAfter: number;
+  date: Date;
+}) {
+  const invoice = {
+    invoiceNumber: data.invoiceNumber,
+    issueDate: data.date.toISOString(),
+    userName: data.userName,
+    shipId: data.shipId,
+    transactionDetails: {
+      type: data.transactionType,
+      description: data.transactionType === 'BANKING' 
+        ? 'Banking Surplus Compliance Credits' 
+        : 'Applying Banked Compliance Credits',
+      year: data.year,
+      amount: parseFloat(data.amount.toFixed(2)),
+      unit: 'gCO2eq',
+    },
+    complianceBalance: {
+      before: parseFloat(data.cbBefore.toFixed(2)),
+      after: parseFloat(data.cbAfter.toFixed(2)),
+      change: parseFloat((data.cbAfter - data.cbBefore).toFixed(2)),
+    },
+    status: 'COMPLETED',
+    generatedBy: 'FuelEU Maritime Compliance System',
+    footer: 'This invoice confirms the completion of your compliance transaction.',
+  };
+  return invoice;
+}
+
 function compareRoute(baselineIntensity: number, comparisonIntensity: number, target: number = TARGET_INTENSITY_2025) {
   const percentDiff = ((comparisonIntensity / baselineIntensity) - 1) * 100;
   const compliant = comparisonIntensity <= target;
@@ -81,6 +118,47 @@ app.get("/routes", async (req: Request, res: Response) => {
       orderBy: { createdAt: "desc" },
     });
     successResponse(res, routes);
+  } catch (error: any) {
+    errorResponse(res, error.message, 500);
+  }
+});
+
+app.post("/routes", async (req: Request, res: Response) => {
+  try {
+    const { routeId, vesselType, fuelType, year, ghgIntensity, fuelConsumption, distance, totalEmissions, isBaseline } = req.body;
+
+    if (!routeId || !vesselType || !fuelType || !year || !ghgIntensity || !fuelConsumption || !distance || !totalEmissions) {
+      return errorResponse(res, "Missing required fields", 400);
+    }
+
+    // Check if route with same combination already exists
+    const existing = await prisma.route.findFirst({
+      where: {
+        year: parseInt(year),
+        vesselType,
+        fuelType,
+      },
+    });
+
+    if (existing) {
+      return errorResponse(res, `Route with year=${year}, vesselType=${vesselType}, fuelType=${fuelType} already exists`, 400);
+    }
+
+    const route = await prisma.route.create({
+      data: {
+        routeId,
+        vesselType,
+        fuelType,
+        year: parseInt(year),
+        ghgIntensity: parseFloat(ghgIntensity),
+        fuelConsumption: parseFloat(fuelConsumption),
+        distance: parseFloat(distance),
+        totalEmissions: parseFloat(totalEmissions),
+        isBaseline: isBaseline || false,
+      },
+    });
+
+    successResponse(res, { message: "Route created successfully", route }, 201);
   } catch (error: any) {
     errorResponse(res, error.message, 500);
   }
@@ -223,6 +301,50 @@ app.get("/compliance/cb", async (req: Request, res: Response) => {
   }
 });
 
+app.post("/compliance/cb", async (req: Request, res: Response) => {
+  try {
+    const { shipId, year, baselineIntensity, actualIntensity, fuelConsumption } = req.body;
+
+    if (!shipId || !year || !baselineIntensity || !actualIntensity || !fuelConsumption) {
+      return errorResponse(res, "Missing required fields: shipId, year, baselineIntensity, actualIntensity, fuelConsumption", 400);
+    }
+
+    const yearNum = parseInt(year);
+
+    // Check if record already exists
+    const existing = await prisma.shipCompliance.findUnique({
+      where: { shipId_year: { shipId, year: yearNum } },
+    });
+
+    if (existing) {
+      return errorResponse(res, `Compliance record for ${shipId} in year ${yearNum} already exists`, 400);
+    }
+
+    const cb = computeCB(parseFloat(baselineIntensity), parseFloat(actualIntensity), parseFloat(fuelConsumption));
+
+    const compliance = await prisma.shipCompliance.create({
+      data: {
+        shipId,
+        year: yearNum,
+        cbGco2eq: cb,
+        baselineIntensity: parseFloat(baselineIntensity),
+        actualIntensity: parseFloat(actualIntensity),
+      },
+    });
+
+    successResponse(res, {
+      message: "Compliance record created successfully",
+      compliance: {
+        ...compliance,
+        cb: parseFloat(cb.toFixed(2)),
+        status: cb >= 0 ? "SURPLUS" : "DEFICIT",
+      },
+    }, 201);
+  } catch (error: any) {
+    errorResponse(res, error.message, 500);
+  }
+});
+
 app.get("/compliance/adjusted-cb", async (req: Request, res: Response) => {
   try {
     const { shipId, year = 2024 } = req.query;
@@ -281,10 +403,14 @@ app.get("/banking/records", async (req: Request, res: Response) => {
 
 app.post("/banking/bank", async (req: Request, res: Response) => {
   try {
-    const { shipId, year, amount } = req.body;
+    const { shipId, year, amount, userName } = req.body;
 
     if (!shipId || !year || amount === undefined) {
       return errorResponse(res, "Missing required fields: shipId, year, amount", 400);
+    }
+
+    if (!userName) {
+      return errorResponse(res, "userName is required for invoice generation", 400);
     }
 
     if (amount <= 0) return errorResponse(res, "Can only bank positive amounts", 400);
@@ -308,12 +434,30 @@ app.post("/banking/bank", async (req: Request, res: Response) => {
       },
     });
 
+    const cbBefore = compliance.cbGco2eq;
+    const cbAfter = compliance.cbGco2eq - amount;
+
+    // Generate invoice
+    const invoiceNumber = `INV-BANK-${Date.now()}-${shipId}`;
+    const invoice = generateInvoice({
+      invoiceNumber,
+      userName,
+      shipId,
+      transactionType: 'BANKING',
+      amount,
+      year: parseInt(year),
+      cbBefore,
+      cbAfter,
+      date: new Date(),
+    });
+
     successResponse(res, {
       message: "Surplus banked successfully",
-      cbBefore: parseFloat(compliance.cbGco2eq.toFixed(2)),
+      cbBefore: parseFloat(cbBefore.toFixed(2)),
       banked: parseFloat(amount.toFixed(2)),
-      cbAfter: parseFloat((compliance.cbGco2eq - amount).toFixed(2)),
+      cbAfter: parseFloat(cbAfter.toFixed(2)),
       bankEntry,
+      invoice,
     });
   } catch (error: any) {
     errorResponse(res, error.message, 500);
@@ -322,10 +466,14 @@ app.post("/banking/bank", async (req: Request, res: Response) => {
 
 app.post("/banking/apply", async (req: Request, res: Response) => {
   try {
-    const { shipId, year, amount } = req.body;
+    const { shipId, year, amount, userName } = req.body;
 
     if (!shipId || !year || amount === undefined) {
       return errorResponse(res, "Missing required fields: shipId, year, amount", 400);
+    }
+
+    if (!userName) {
+      return errorResponse(res, "userName is required for invoice generation", 400);
     }
 
     if (amount <= 0) return errorResponse(res, "Can only apply positive amounts", 400);
@@ -365,11 +513,26 @@ app.post("/banking/apply", async (req: Request, res: Response) => {
       data: { cbGco2eq: cbAfter },
     });
 
+    // Generate invoice
+    const invoiceNumber = `INV-APPLY-${Date.now()}-${shipId}`;
+    const invoice = generateInvoice({
+      invoiceNumber,
+      userName,
+      shipId,
+      transactionType: 'APPLY_CREDITS',
+      amount,
+      year: parseInt(year),
+      cbBefore,
+      cbAfter,
+      date: new Date(),
+    });
+
     successResponse(res, {
       message: "Surplus applied successfully",
       cbBefore: parseFloat(cbBefore.toFixed(2)),
       applied: parseFloat(amount.toFixed(2)),
       cbAfter: parseFloat(cbAfter.toFixed(2)),
+      invoice,
     });
   } catch (error: any) {
     errorResponse(res, error.message, 500);

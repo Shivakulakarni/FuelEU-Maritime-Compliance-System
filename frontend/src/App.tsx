@@ -11,7 +11,6 @@ import QuickSearch from "./adapters/ui/components/QuickSearch";
 import KeyboardShortcutsHelp from "./adapters/ui/components/KeyboardShortcutsHelp";
 import NetworkStatus from "./adapters/ui/components/NetworkStatus";
 import ProgressBar from "./adapters/ui/components/ProgressBar";
-import AnnouncementBar from "./adapters/ui/components/AnnouncementBar";
 import FloatingCTA from "./adapters/ui/components/FloatingCTA";
 import { ToastProvider } from "./adapters/ui/context/ToastContext";
 import { ThemeProvider, useTheme } from "./adapters/ui/context/ThemeContext";
@@ -54,7 +53,6 @@ function AppContent() {
 
   return (
     <>
-      <AnnouncementBar />
       <ProgressBar />
       <ScrollToTop />
       <Navbar />

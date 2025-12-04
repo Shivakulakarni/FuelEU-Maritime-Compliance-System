@@ -299,7 +299,6 @@ const LandingPage = () => {
           </motion.div>
         </div>
       </section>
-
       {/* ============ STATS SECTION WITH ANIMATION ============= */}
       <section className="py-24 relative">
         <div className="absolute inset-0 bg-gradient-to-b from-transparent via-teal-500/5 to-transparent"></div>
